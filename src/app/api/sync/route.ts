@@ -112,32 +112,34 @@ function formatPostText(value: string, source: string): string {
 
   let formatted = root.html() || "";
   formatted = formatted.replace(/(?:<br\s*\/?>(\s*)){3,}/gi, "<br><br>");
-  formatted = formatted.replace(new RegExp("@" + source.replace(/[.*+?^${}()|[\]\\]/g, "\\function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
+  formatted = formatted.replace(new RegExp("@" + source.replace(/[.*+?^${}()|[\]\\]/g, "\\function formatPostText(value: string, source: string): string {
+  // Keep original inline formatting and hyperlinks, but strip preview-only markup.
+  const $ = cheerio.load(`<div id="message-root">${value}</div>`, null, false);
+  const root = $("#message-root");
+  const allowed = new Set(["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "blockquote", "br"]);
 
-function formatPostText(value: string, source: string): string {
-  const destinationUsername = TARGET.startsWith("@") ? TARGET.slice(1) : "";
-  let formatted = escapeHtml(value);
-
-  if (destinationUsername) {
-    formatted = formatted.replace(new RegExp("@" + source, "gi"), "t.me/" + destinationUsername);
-  }
-
-  formatted = formatted.replace(/https?:\/\/[^\s]+/gi, (match) => {
-    const trailing = match.match(/[),.!?;:]+$/)?.[0] || "";
-    const url = trailing ? match.slice(0, -trailing.length) : match;
-    return '<a href="' + url + '">' + url + "</a>" + trailing;
+  root.find("div, p").each((_, element) => {
+    const node = $(element);
+    node.replaceWith($("<br>"), node.contents(), $("<br>"));
   });
 
-  const reminder = "If this isn't for you, please share it with others who might be interested.";
-  const escapedReminder = escapeHtml(reminder);
-  formatted = formatted.split(escapedReminder).join("<b>" + escapedReminder + "</b>");
-  return formatted;
+  root.find("*").toArray().forEach((element) => {
+    const node = $(element);
+    const tag = (element as { tagName?: string }).tagName?.toLowerCase() || "";
+    if (!allowed.has(tag)) {
+      node.replaceWith(node.contents());
+      return;
+    }
+    const href = tag === "a" ? String(node.attr("href") || "") : "";
+    for (const attribute of Object.keys(element.attribs || {})) node.removeAttr(attribute);
+    if (tag === "a" && /^https?:\\/\\//i.test(href)) node.attr("href", href);
+  });
+
+  let formatted = root.html() || "";
+  formatted = formatted.replace(/(?:<br\\s*\\/?>(\\s*)){3,}/gi, "<br><br>");
+  const targetUsername = TARGET.startsWith("@") ? TARGET.slice(1) : TARGET;
+  const attribution = '<br><br><a href="https://t.me/' + targetUsername + '">📢 Follow @' + targetUsername + '</a>';
+  return formatted + attribution;
 }
 
 async function sendPhotoByUpload"), "gi"), "@" + source);
