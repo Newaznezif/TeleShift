@@ -86,60 +86,27 @@ async function telegramCall(token: string, method: string, payload: Record<strin
 }
 
 function formatPostText(value: string, source: string): string {
-  // Preserve Telegram's original inline formatting and links, while removing
-  // preview-only markup and attributes that Telegram's Bot API does not accept.
+  // Preserve Telegram formatting and links while removing preview-only markup.
   const $ = cheerio.load(`<div id="message-root">${value}</div>`, null, false);
   const root = $("#message-root");
   const allowed = new Set(["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "blockquote", "br"]);
-
   root.find("div, p").each((_, element) => {
     const node = $(element);
     node.replaceWith($("<br>"), node.contents(), $("<br>"));
   });
-
   root.find("*").toArray().forEach((element) => {
     const node = $(element);
     const tag = (element as { tagName?: string }).tagName?.toLowerCase() || "";
-    if (!allowed.has(tag)) {
-      node.replaceWith(node.contents());
-      return;
-    }
-
+    if (!allowed.has(tag)) { node.replaceWith(node.contents()); return; }
     const href = tag === "a" ? String(node.attr("href") || "") : "";
     for (const attribute of Object.keys(element.attribs || {})) node.removeAttr(attribute);
-    if (tag === "a" && /^https?:\/\//i.test(href)) node.attr("href", href);
+    if (tag === "a" && href.startsWith("https://")) node.attr("href", href);
+    if (tag === "a" && href.startsWith("http://")) node.attr("href", href);
   });
-
-  let formatted = root.html() || "";
-  formatted = formatted.replace(/(?:<br\s*\/?>(\s*)){3,}/gi, "<br><br>");
-  formatted = formatted.replace(new RegExp("@" + source.replace(/[.*+?^${}()|[\]\\]/g, "\\function formatPostText(value: string, source: string): string {
-  // Keep original inline formatting and hyperlinks, but strip preview-only markup.
-  const $ = cheerio.load(`<div id="message-root">${value}</div>`, null, false);
-  const root = $("#message-root");
-  const allowed = new Set(["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "blockquote", "br"]);
-
-  root.find("div, p").each((_, element) => {
-    const node = $(element);
-    node.replaceWith($("<br>"), node.contents(), $("<br>"));
-  });
-
-  root.find("*").toArray().forEach((element) => {
-    const node = $(element);
-    const tag = (element as { tagName?: string }).tagName?.toLowerCase() || "";
-    if (!allowed.has(tag)) {
-      node.replaceWith(node.contents());
-      return;
-    }
-    const href = tag === "a" ? String(node.attr("href") || "") : "";
-    for (const attribute of Object.keys(element.attribs || {})) node.removeAttr(attribute);
-    if (tag === "a" && /^https?:\\/\\//i.test(href)) node.attr("href", href);
-  });
-
   let formatted = root.html() || "";
   formatted = formatted.replace(/(?:<br\\s*\\/?>(\\s*)){3,}/gi, "<br><br>");
   const targetUsername = TARGET.startsWith("@") ? TARGET.slice(1) : TARGET;
-  const attribution = '<br><br><a href="https://t.me/' + targetUsername + '">📢 Follow @' + targetUsername + '</a>';
-  return formatted + attribution;
+  return formatted + '<br><br><a href="https://t.me/' + targetUsername + '">📢 Follow @' + targetUsername + '</a>';
 }
 
 async function sendPhotoByUpload"), "gi"), "@" + source);
