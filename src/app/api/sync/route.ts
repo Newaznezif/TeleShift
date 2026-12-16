@@ -113,53 +113,80 @@ function formatPostText(value: string, source: string): string {
   return formatted;
 }
 
-async function forwardPost(token: string, source: string, post: ChannelPost) {
-  const text = post.text ? formatPostText(post.text, source) : "";
+async function sendPhotoByUpload(token: string, photoUrl: string, caption?: string) {
+  const imageResponse = await fetch(photoUrl, {
+    headers: {
+      "user-agent": "Mozilla/5.0 (compatible; TeleShift/1.0)",
+      referer: "https://t.me/",
+    },
+    cache: "no-store",
+    signal: AbortSignal.timeout(20000),
+  });
 
-  if (post.photos.length) {
-    const chunks: string[][] = [];
-    for (let i = 0; i < post.photos.length; i += 10) chunks.push(post.photos.slice(i, i + 10));
-
-    for (let index = 0; index < chunks.length; index++) {
-      const chunk = chunks[index];
-      const caption = index === 0 && text.length <= 1024 ? text : undefined;
-
-      if (chunk.length === 1) {
-        await telegramCall(token, "sendPhoto", {
-          chat_id: TARGET,
-          photo: chunk[0],
-          ...(caption ? { caption, parse_mode: "HTML" } : {}),
-        });
-      } else {
-        await telegramCall(token, "sendMediaGroup", {
-          chat_id: TARGET,
-          media: chunk.map((photo, photoIndex) => ({
-            type: "photo",
-            media: photo,
-            ...(index === 0 && photoIndex === 0 && caption ? { caption, parse_mode: "HTML" } : {}),
-          })),
-        });
-      }
-    }
-
-    if (text.length > 1024) {
-      await telegramCall(token, "sendMessage", {
-        chat_id: TARGET,
-        text,
-        parse_mode: "HTML",
-        disable_web_page_preview: false,
-      });
-    }
-    return;
+  if (!imageResponse.ok) {
+    throw new Error(`Source image returned HTTP ${imageResponse.status}`);
   }
 
-  if (post.text) {
+  const contentType = imageResponse.headers.get("content-type") || "";
+  if (!contentType.toLowerCase().startsWith("image/")) {
+    throw new Error(`Source URL did not return an image (${contentType || "unknown content type"})`);
+  }
+
+  const image = await imageResponse.blob();
+  if (!image.size || image.size > 10 * 1024 * 1024) {
+    throw new Error(`Image size is invalid or exceeds Telegram's 10 MB limit (${image.size} bytes)`);
+  }
+
+  const form = new FormData();
+  form.append("chat_id", TARGET);
+  form.append("photo", image, "teleshift-image.jpg");
+  if (caption) {
+    form.append("caption", caption);
+    form.append("parse_mode", "HTML");
+  }
+
+  const response = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+    method: "POST",
+    body: form,
+    signal: AbortSignal.timeout(30000),
+  });
+  const result = await response.json();
+  if (!response.ok || !result.ok) {
+    throw new Error(`Telegram sendPhoto upload failed: ${result.description || response.status}`);
+  }
+}
+
+async function forwardPost(token: string, source: string, post: ChannelPost) {
+  const text = post.text ? formatPostText(post.text, source) : "";
+  let deliveredPhotos = 0;
+  let firstPhotoCaptionUsed = false;
+  const photoErrors: string[] = [];
+
+  for (const photo of post.photos) {
+    const caption = !firstPhotoCaptionUsed && text.length <= 1024 ? text : undefined;
+    try {
+      await sendPhotoByUpload(token, photo, caption);
+      deliveredPhotos++;
+      if (caption) firstPhotoCaptionUsed = true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unknown photo error";
+      photoErrors.push(message);
+      console.error(`TeleShift photo forwarding failed for @${source}/${post.id}:`, message);
+    }
+  }
+
+  // If every image failed, preserve the announcement text rather than losing the post.
+  if (text && (!deliveredPhotos || text.length > 1024)) {
     await telegramCall(token, "sendMessage", {
       chat_id: TARGET,
       text: text.length > 3900 ? text.slice(0, 3890) + "…" : text,
       parse_mode: "HTML",
       disable_web_page_preview: false,
     });
+  }
+
+  if (!text && !deliveredPhotos) {
+    throw new Error(`All ${post.photos.length} photo uploads failed: ${photoErrors.join("; ")}`);
   }
 }
 
