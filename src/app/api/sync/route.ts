@@ -20,36 +20,55 @@ function required(name: string): string {
 }
 
 async function getLatestPosts(source: string): Promise<ChannelPost[]> {
-  const response = await fetch(`https://t.me/s/${encodeURIComponent(source)}`, {
-    headers: { "user-agent": "Mozilla/5.0 (compatible; TeleShift/1.0)" },
-    cache: "no-store",
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!response.ok) throw new Error(`Source @${source} returned HTTP ${response.status}`);
+  const posts = new Map<number, ChannelPost>();
+  const windowStart = Date.now() - 24 * 60 * 60 * 1000;
+  let before: number | undefined;
 
-  const $ = cheerio.load(await response.text());
-  const posts: ChannelPost[] = [];
+  // Telegram's public preview is paginated. Walk backwards until we reach
+  // posts older than 24 hours, with a hard page cap to bound each cron run.
+  for (let page = 0; page < 20; page++) {
+    const url = new URL(`https://t.me/s/${encodeURIComponent(source)}`);
+    if (before) url.searchParams.set("before", String(before));
 
-  $(".tgme_widget_message[data-post]").each((_, element) => {
-    const post = $(element);
-    const raw = String(post.attr("data-post") || "");
-    const id = Number(raw.split("/").pop());
-    const text = post.find(".tgme_widget_message_text").text().trim();
-    const datetime = post.find("time").attr("datetime");
-    const publishedAt = datetime ? Date.parse(datetime) : NaN;
-    const photos: string[] = [];
+    const response = await fetch(url.toString(), {
+      headers: { "user-agent": "Mozilla/5.0 (compatible; TeleShift/1.0)" },
+      cache: "no-store",
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) throw new Error(`Source @${source} returned HTTP ${response.status}`);
 
-    post.find(".tgme_widget_message_photo_wrap").each((__, photoElement) => {
-      const style = String($(photoElement).attr("style") || "");
-      const match = style.match(/background-image\s*:\s*url\((['"]?)(.*?)\1\)/i);
-      const url = match?.[2];
-      if (url && /^https:\/\//i.test(url) && !photos.includes(url)) photos.push(url);
+    const $ = cheerio.load(await response.text());
+    let oldestId = Number.POSITIVE_INFINITY;
+    let oldestTimestamp = Number.POSITIVE_INFINITY;
+
+    $(".tgme_widget_message[data-post]").each((_, element) => {
+      const post = $(element);
+      const raw = String(post.attr("data-post") || "");
+      const id = Number(raw.split("/").pop());
+      const text = post.find(".tgme_widget_message_text").text().trim();
+      const datetime = post.find("time").attr("datetime");
+      const publishedAt = datetime ? Date.parse(datetime) : NaN;
+      const photos: string[] = [];
+
+      post.find(".tgme_widget_message_photo_wrap").each((__, photoElement) => {
+        const style = String($(photoElement).attr("style") || "");
+        const match = style.match(/background-image\\s*:\\s*url\\((['"]?)(.*?)\\1\\)/i);
+        const photoUrl = match?.[2];
+        if (photoUrl && /^https:\\/\\//i.test(photoUrl) && !photos.includes(photoUrl)) photos.push(photoUrl);
+      });
+
+      if (Number.isSafeInteger(id) && id > 0 && Number.isFinite(publishedAt)) {
+        posts.set(id, { id, text, photos, publishedAt });
+        if (id < oldestId) oldestId = id;
+        if (publishedAt < oldestTimestamp) oldestTimestamp = publishedAt;
+      }
     });
 
-    if (Number.isSafeInteger(id) && id > 0 && Number.isFinite(publishedAt)) posts.push({ id, text, photos, publishedAt });
-  });
+    if (!Number.isFinite(oldestId) || oldestTimestamp < windowStart) break;
+    before = oldestId;
+  }
 
-  return posts.sort((a, b) => a.id - b.id);
+  return [...posts.values()].sort((a, b) => a.id - b.id);
 }
 
 async function telegramCall(token: string, method: string, payload: Record<string, unknown>) {
