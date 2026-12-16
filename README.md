@@ -27,11 +27,10 @@ Set these in Vercel Project Settings → Environment Variables:
 | `UPSTASH_REDIS_REST_TOKEN` | Upstash Redis REST token |
 | `CRON_SECRET` | Long random secret used to authorize scheduled sync requests |
 
-## Scheduling with GitHub Actions
+## Scheduling
 
-The workflow in `.github/workflows/sync.yml` runs every five minutes and can also be started manually.
-
-Add a repository Actions secret named `CRON_SECRET` with the exact same value as the `CRON_SECRET` environment variable in Vercel:
+- Vercel has a daily fallback configured in `vercel.json` at 00:00 UTC (03:00 Ethiopia time). Hobby cron timing can vary within the scheduled hour.
+- The GitHub Actions workflow in `.github/workflows/sync.yml` is configured to run every five minutes and can also be started manually. It requires a repository Actions secret named `CRON_SECRET` with the same value as the Vercel `CRON_SECRET` environment variable:
 
 1. Open GitHub repository Settings → Secrets and variables → Actions.
 2. Choose **New repository secret**.
