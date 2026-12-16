@@ -52,9 +52,9 @@ async function getLatestPosts(source: string): Promise<ChannelPost[]> {
 
       post.find(".tgme_widget_message_photo_wrap").each((__, photoElement) => {
         const style = String($(photoElement).attr("style") || "");
-        const match = style.match(/background-image\\s*:\\s*url\\((['"]?)(.*?)\\1\\)/i);
+        const match = style.match(/background-image\s*:\s*url\((['"]?)(.*?)\1\)/i);
         const photoUrl = match?.[2];
-        if (photoUrl && /^https:\\/\\//i.test(photoUrl) && !photos.includes(photoUrl)) photos.push(photoUrl);
+        if (photoUrl && /^https:\/\//i.test(photoUrl) && !photos.includes(photoUrl)) photos.push(photoUrl);
       });
 
       if (Number.isSafeInteger(id) && id > 0 && Number.isFinite(publishedAt)) {
