@@ -109,13 +109,6 @@ function formatPostText(value: string): string {
   return formatted + '<br><br><a href="https://t.me/' + targetUsername + '">📢 Follow @' + targetUsername + '</a>';
 }
 
-async function sendPhotoByUpload"), "gi"), "@" + source);
-
-  const targetUsername = TARGET.startsWith("@") ? TARGET.slice(1) : TARGET;
-  const attribution = '<br><br><a href="https://t.me/' + targetUsername + '">📢 Follow @' + targetUsername + '</a>';
-  return formatted + attribution;
-}
-
 async function sendPhotoByUpload(token: string, photoUrl: string, caption?: string) {
   const imageResponse = await fetch(photoUrl, {
     headers: {
