@@ -5,9 +5,11 @@ import * as cheerio from "cheerio";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const SOURCE = process.env.SOURCE_CHANNEL_USERNAME || "opportunity_alerts";
+const SOURCES = (process.env.SOURCE_CHANNEL_USERNAMES || process.env.SOURCE_CHANNEL_USERNAME || "opportunity_alerts")
+  .split(",")
+  .map((name) => name.trim().replace(/^@/, ""))
+  .filter(Boolean);
 const TARGET = process.env.TELEGRAM_TARGET_CHAT_ID || "@ETHIO_STUDENTS_PAGE";
-const CURSOR_KEY = `teleshift:${SOURCE}:last_post_id`;
 
 type ChannelPost = { id: number; text: string; photos: string[] };
 
@@ -17,13 +19,13 @@ function required(name: string): string {
   return value;
 }
 
-async function getLatestPosts(): Promise<ChannelPost[]> {
-  const response = await fetch(`https://t.me/s/${encodeURIComponent(SOURCE)}`, {
+async function getLatestPosts(source: string): Promise<ChannelPost[]> {
+  const response = await fetch(`https://t.me/s/${encodeURIComponent(source)}`, {
     headers: { "user-agent": "Mozilla/5.0 (compatible; TeleShift/1.0)" },
     cache: "no-store",
     signal: AbortSignal.timeout(15000),
   });
-  if (!response.ok) throw new Error(`Source channel returned HTTP ${response.status}`);
+  if (!response.ok) throw new Error(`Source @${source} returned HTTP ${response.status}`);
 
   const $ = cheerio.load(await response.text());
   const posts: ChannelPost[] = [];
@@ -37,9 +39,9 @@ async function getLatestPosts(): Promise<ChannelPost[]> {
 
     post.find(".tgme_widget_message_photo_wrap").each((__, photoElement) => {
       const style = String($(photoElement).attr("style") || "");
-      const match = style.match(/background-image\s*:\s*url\((['"]?)(.*?)\1\)/i);
+      const match = style.match(/background-image\\s*:\\s*url\\((['"]?)(.*?)\\1\\)/i);
       const url = match?.[2];
-      if (url && /^https:\/\//i.test(url) && !photos.includes(url)) photos.push(url);
+      if (url && /^https:\\/\\//i.test(url) && !photos.includes(url)) photos.push(url);
     });
 
     if (Number.isSafeInteger(id) && id > 0) posts.push({ id, text, photos });
@@ -62,9 +64,9 @@ async function telegramCall(token: string, method: string, payload: Record<strin
   return result;
 }
 
-async function forwardPost(token: string, post: ChannelPost) {
-  const sourceLink = `https://t.me/${SOURCE}/${post.id}`;
-  const text = post.text ? `${post.text}\n\nSource: ${sourceLink}` : `Source: ${sourceLink}`;
+async function forwardPost(token: string, source: string, post: ChannelPost) {
+  const sourceLink = `https://t.me/${source}/${post.id}`;
+  const text = post.text ? `${post.text}\\n\\nSource: ${sourceLink}` : `Source: ${sourceLink}`;
 
   if (post.photos.length) {
     const chunks: string[][] = [];
@@ -105,7 +107,7 @@ async function forwardPost(token: string, post: ChannelPost) {
   if (post.text) {
     await telegramCall(token, "sendMessage", {
       chat_id: TARGET,
-      text: text.length > 3900 ? `${text.slice(0, 3890)}…\n\nSource: ${sourceLink}` : text,
+      text: text.length > 3900 ? `${text.slice(0, 3890)}…\\n\\nSource: ${sourceLink}` : text,
       disable_web_page_preview: false,
     });
   }
@@ -120,47 +122,57 @@ export async function GET(request: Request) {
   try {
     const token = required("TELEGRAM_BOT_TOKEN");
     const redis = Redis.fromEnv();
-    const posts = await getLatestPosts();
+    const results: Array<{ source: string; initialized?: boolean; checked?: number; forwarded?: number; skippedUnsupported?: number; latestPostId?: number; message?: string }> = [];
 
-    if (!posts.length) {
-      return NextResponse.json({ ok: true, message: "No posts found on the source preview." });
-    }
+    for (const source of SOURCES) {
+      const cursorKey = `teleshift:${source}:last_post_id`;
+      const posts = await getLatestPosts(source);
 
-    const latestId = posts[posts.length - 1].id;
-    const savedCursor = await redis.get<number>(CURSOR_KEY);
-
-    if (savedCursor === null) {
-      await redis.set(CURSOR_KEY, latestId);
-      return NextResponse.json({
-        ok: true,
-        initialized: true,
-        latestPostId: latestId,
-        forwarded: 0,
-        message: "Cursor initialized; existing posts were not copied.",
-      });
-    }
-
-    const pending = posts.filter((post) => post.id > Number(savedCursor));
-    let forwarded = 0;
-    let skippedUnsupported = 0;
-
-    for (const post of pending) {
-      if (!post.text && !post.photos.length) {
-        await redis.set(CURSOR_KEY, post.id);
-        skippedUnsupported++;
+      if (!posts.length) {
+        results.push({ source, message: "No posts found on the public preview." });
         continue;
       }
-      await forwardPost(token, post);
-      await redis.set(CURSOR_KEY, post.id);
-      forwarded++;
+
+      const latestId = posts[posts.length - 1].id;
+      const savedCursor = await redis.get<number>(cursorKey);
+
+      if (savedCursor === null) {
+        await redis.set(cursorKey, latestId);
+        results.push({
+          source,
+          initialized: true,
+          latestPostId: latestId,
+          forwarded: 0,
+          message: "Cursor initialized; existing posts were not copied.",
+        });
+        continue;
+      }
+
+      const pending = posts.filter((post) => post.id > Number(savedCursor));
+      let forwarded = 0;
+      let skippedUnsupported = 0;
+
+      for (const post of pending) {
+        if (!post.text && !post.photos.length) {
+          await redis.set(cursorKey, post.id);
+          skippedUnsupported++;
+          continue;
+        }
+        await forwardPost(token, source, post);
+        await redis.set(cursorKey, post.id);
+        forwarded++;
+      }
+
+      results.push({ source, checked: posts.length, forwarded, skippedUnsupported, latestPostId: latestId });
     }
 
     return NextResponse.json({
       ok: true,
-      checked: posts.length,
-      forwarded,
-      skippedUnsupported,
-      latestPostId: latestId,
+      sources: results,
+      totals: {
+        forwarded: results.reduce((sum, item) => sum + (item.forwarded || 0), 0),
+        initialized: results.filter((item) => item.initialized).length,
+      },
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unexpected sync error";
