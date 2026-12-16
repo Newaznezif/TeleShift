@@ -92,7 +92,9 @@ function formatPostText(value: string): string {
   const allowed = new Set(["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "blockquote", "br"]);
   root.find("div, p").each((_, element) => {
     const node = $(element);
-    node.replaceWith($("<br>"), node.contents(), $("<br>"));
+    node.before("<br>");
+    node.after("<br>");
+    node.replaceWith(node.contents());
   });
   root.find("*").toArray().forEach((element) => {
     const node = $(element);
