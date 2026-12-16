@@ -1,17 +1,18 @@
 # TeleShift
 
-TeleShift relays new text posts from a public Telegram channel preview to a destination channel using a Telegram bot.
+TeleShift relays new posts from the public Telegram channel preview `@opportunity_alerts` to the destination channel `@ETHIO_STUDENTS_PAGE` using the Telegram Bot API.
 
 ## Current MVP scope
 
 - Reads the public preview at `https://t.me/s/<channel>`.
-- Forwards newly detected text posts in chronological order.
+- Detects new posts and processes them in chronological order.
+- Forwards text posts and photo posts (including photo albums) with source links.
 - Stores the last processed post ID in Upstash Redis to prevent duplicate forwarding.
 - Uses the Telegram Bot API to publish to the destination channel.
-- Protects the sync endpoint with a bearer secret for scheduled requests.
+- Protects the sync endpoint with a bearer secret.
 - The first sync initializes the cursor and does not copy historical posts.
 
-**Known limitation:** this initial version forwards text-only posts. Photo, video, document, and album forwarding are not implemented yet. Public Telegram preview markup is not a guaranteed API and may change or restrict automated requests.
+**Known limitations:** video, audio, and document forwarding are not implemented yet. Telegram's public preview is not an official API and its markup or availability can change. The scraper may miss posts if Telegram restricts the preview or more posts are published than remain visible between syncs.
 
 ## Environment variables
 
@@ -24,7 +25,21 @@ Set these in Vercel Project Settings → Environment Variables:
 | `SOURCE_CHANNEL_USERNAME` | Public source username without `@`, e.g. `opportunity_alerts` |
 | `UPSTASH_REDIS_REST_URL` | Upstash Redis REST URL |
 | `UPSTASH_REDIS_REST_TOKEN` | Upstash Redis REST token |
-| `CRON_SECRET` | Long random secret used to authorize scheduled sync calls |
+| `CRON_SECRET` | Long random secret used to authorize scheduled sync requests |
+
+## Scheduling with GitHub Actions
+
+The workflow in `.github/workflows/sync.yml` runs every five minutes and can also be started manually.
+
+Add a repository Actions secret named `CRON_SECRET` with the exact same value as the `CRON_SECRET` environment variable in Vercel:
+
+1. Open GitHub repository Settings → Secrets and variables → Actions.
+2. Choose **New repository secret**.
+3. Name: `CRON_SECRET`.
+4. Value: copy the existing `CRON_SECRET` value from Vercel's project environment variables.
+5. Save the secret.
+
+Do not put the secret in source code, workflow files, URLs, or commit history.
 
 ## Run locally
 
@@ -39,10 +54,6 @@ Call the sync endpoint with:
 curl -H "Authorization: Bearer YOUR_CRON_SECRET" http://localhost:3000/api/sync
 ```
 
-## Scheduling
-
-Use an external scheduler such as cron-job.org to call `https://YOUR_DOMAIN/api/sync` once per minute with header `Authorization: Bearer YOUR_CRON_SECRET`. Do not expose the secret in a public URL.
-
 ## Deployment
 
-Import this repository into Vercel, add the environment variables, and deploy. Configure the scheduler only after testing the endpoint manually.
+The production app is deployed at https://teleshift.vercel.app. Add the environment variables above before running the sync workflow.
