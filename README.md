@@ -35,7 +35,7 @@ Set these in Vercel Project Settings → Environment Variables:
 1. Open GitHub repository Settings → Secrets and variables → Actions.
 2. Choose **New repository secret**.
 3. Name: `CRON_SECRET`.
-4. Value: copy the existing `CRON_SECRET` value from Vercel's project environment variables.
+4. Use the same value as Vercel's `CRON_SECRET`. If Vercel hides the existing sensitive value, replace the Vercel `CRON_SECRET` with a new strong random value first, then enter that exact new value here.
 5. Save the secret.
 
 Do not put the secret in source code, workflow files, URLs, or commit history.
