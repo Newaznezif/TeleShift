@@ -39,9 +39,9 @@ async function getLatestPosts(source: string): Promise<ChannelPost[]> {
 
     post.find(".tgme_widget_message_photo_wrap").each((__, photoElement) => {
       const style = String($(photoElement).attr("style") || "");
-      const match = style.match(/background-image\\s*:\\s*url\\((['"]?)(.*?)\\1\\)/i);
+      const match = style.match(/background-image\s*:\s*url\((['"]?)(.*?)\1\)/i);
       const url = match?.[2];
-      if (url && /^https:\\/\\//i.test(url) && !photos.includes(url)) photos.push(url);
+      if (url && /^https:\/\//i.test(url) && !photos.includes(url)) photos.push(url);
     });
 
     if (Number.isSafeInteger(id) && id > 0) posts.push({ id, text, photos });
@@ -66,7 +66,7 @@ async function telegramCall(token: string, method: string, payload: Record<strin
 
 async function forwardPost(token: string, source: string, post: ChannelPost) {
   const sourceLink = `https://t.me/${source}/${post.id}`;
-  const text = post.text ? `${post.text}\\n\\nSource: ${sourceLink}` : `Source: ${sourceLink}`;
+  const text = post.text ? `${post.text}\n\nSource: ${sourceLink}` : `Source: ${sourceLink}`;
 
   if (post.photos.length) {
     const chunks: string[][] = [];
@@ -107,7 +107,7 @@ async function forwardPost(token: string, source: string, post: ChannelPost) {
   if (post.text) {
     await telegramCall(token, "sendMessage", {
       chat_id: TARGET,
-      text: text.length > 3900 ? `${text.slice(0, 3890)}…\\n\\nSource: ${sourceLink}` : text,
+      text: text.length > 3900 ? `${text.slice(0, 3890)}…\n\nSource: ${sourceLink}` : text,
       disable_web_page_preview: false,
     });
   }
