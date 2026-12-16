@@ -45,7 +45,7 @@ async function getLatestPosts(source: string): Promise<ChannelPost[]> {
       const post = $(element);
       const raw = String(post.attr("data-post") || "");
       const id = Number(raw.split("/").pop());
-      const text = post.find(".tgme_widget_message_text").text().trim();
+      const text = post.find(".tgme_widget_message_text").html()?.trim() || "";
       const datetime = post.find("time").attr("datetime");
       const publishedAt = datetime ? Date.parse(datetime) : NaN;
       const photos: string[] = [];
@@ -85,7 +85,34 @@ async function telegramCall(token: string, method: string, payload: Record<strin
   return result;
 }
 
-function escapeHtml(value: string): string {
+function formatPostText(value: string, source: string): string {
+  // Preserve Telegram's original inline formatting and links, while removing
+  // preview-only markup and attributes that Telegram's Bot API does not accept.
+  const $ = cheerio.load(`<div id="message-root">${value}</div>`, null, false);
+  const root = $("#message-root");
+  const allowed = new Set(["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "blockquote", "br"]);
+
+  root.find("div, p").each((_, element) => {
+    const node = $(element);
+    node.replaceWith($("<br>"), node.contents(), $("<br>"));
+  });
+
+  root.find("*").toArray().forEach((element) => {
+    const node = $(element);
+    const tag = (element as { tagName?: string }).tagName?.toLowerCase() || "";
+    if (!allowed.has(tag)) {
+      node.replaceWith(node.contents());
+      return;
+    }
+
+    const href = tag === "a" ? String(node.attr("href") || "") : "";
+    for (const attribute of Object.keys(element.attribs || {})) node.removeAttr(attribute);
+    if (tag === "a" && /^https?:\/\//i.test(href)) node.attr("href", href);
+  });
+
+  let formatted = root.html() || "";
+  formatted = formatted.replace(/(?:<br\s*\/?>(\s*)){3,}/gi, "<br><br>");
+  formatted = formatted.replace(new RegExp("@" + source.replace(/[.*+?^${}()|[\]\\]/g, "\\function escapeHtml(value: string): string {
   return value
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -111,6 +138,13 @@ function formatPostText(value: string, source: string): string {
   const escapedReminder = escapeHtml(reminder);
   formatted = formatted.split(escapedReminder).join("<b>" + escapedReminder + "</b>");
   return formatted;
+}
+
+async function sendPhotoByUpload"), "gi"), "@" + source);
+
+  const targetUsername = TARGET.startsWith("@") ? TARGET.slice(1) : TARGET;
+  const attribution = '<br><br><a href="https://t.me/' + targetUsername + '">📢 Follow @' + targetUsername + '</a>';
+  return formatted + attribution;
 }
 
 async function sendPhotoByUpload(token: string, photoUrl: string, caption?: string) {
