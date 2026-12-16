@@ -64,9 +64,36 @@ async function telegramCall(token: string, method: string, payload: Record<strin
   return result;
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatPostText(value: string, source: string): string {
+  const destinationUsername = TARGET.startsWith("@") ? TARGET.slice(1) : "";
+  let formatted = escapeHtml(value);
+
+  if (destinationUsername) {
+    formatted = formatted.replace(new RegExp("@" + source, "gi"), "t.me/" + destinationUsername);
+  }
+
+  formatted = formatted.replace(/https?:\/\/[^\s&lt;&gt;]+/gi, (match) => {
+    const trailing = match.match(/[),.!?;:]+$/)?.[0] || "";
+    const url = trailing ? match.slice(0, -trailing.length) : match;
+    return '<a href="' + url + '">' + url + "</a>" + trailing;
+  });
+
+  const reminder = "If this isn't for you, please share it with others who might be interested.";
+  const escapedReminder = escapeHtml(reminder);
+  formatted = formatted.split(escapedReminder).join("<b>" + escapedReminder + "</b>");
+  return formatted;
+}
+
 async function forwardPost(token: string, source: string, post: ChannelPost) {
-  const sourceLink = `https://t.me/${source}/${post.id}`;
-  const text = post.text ? `${post.text}\n\nSource: ${sourceLink}` : `Source: ${sourceLink}`;
+  const text = post.text ? formatPostText(post.text, source) : "";
 
   if (post.photos.length) {
     const chunks: string[][] = [];
@@ -80,7 +107,7 @@ async function forwardPost(token: string, source: string, post: ChannelPost) {
         await telegramCall(token, "sendPhoto", {
           chat_id: TARGET,
           photo: chunk[0],
-          ...(caption ? { caption } : {}),
+          ...(caption ? { caption, parse_mode: "HTML" } : {}),
         });
       } else {
         await telegramCall(token, "sendMediaGroup", {
@@ -88,7 +115,7 @@ async function forwardPost(token: string, source: string, post: ChannelPost) {
           media: chunk.map((photo, photoIndex) => ({
             type: "photo",
             media: photo,
-            ...(index === 0 && photoIndex === 0 && caption ? { caption } : {}),
+            ...(index === 0 && photoIndex === 0 && caption ? { caption, parse_mode: "HTML" } : {}),
           })),
         });
       }
@@ -98,6 +125,7 @@ async function forwardPost(token: string, source: string, post: ChannelPost) {
       await telegramCall(token, "sendMessage", {
         chat_id: TARGET,
         text,
+        parse_mode: "HTML",
         disable_web_page_preview: false,
       });
     }
@@ -107,7 +135,8 @@ async function forwardPost(token: string, source: string, post: ChannelPost) {
   if (post.text) {
     await telegramCall(token, "sendMessage", {
       chat_id: TARGET,
-      text: text.length > 3900 ? `${text.slice(0, 3890)}…\n\nSource: ${sourceLink}` : text,
+      text: text.length > 3900 ? text.slice(0, 3890) + "…" : text,
+      parse_mode: "HTML",
       disable_web_page_preview: false,
     });
   }
