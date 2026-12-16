@@ -85,7 +85,7 @@ async function telegramCall(token: string, method: string, payload: Record<strin
   return result;
 }
 
-function formatPostText(value: string, source: string): string {
+function formatPostText(value: string): string {
   // Preserve Telegram formatting and links while removing preview-only markup.
   const $ = cheerio.load(`<div id="message-root">${value}</div>`, null, false);
   const root = $("#message-root");
@@ -104,7 +104,7 @@ function formatPostText(value: string, source: string): string {
     if (tag === "a" && href.startsWith("http://")) node.attr("href", href);
   });
   let formatted = root.html() || "";
-  formatted = formatted.replace(/(?:<br\\s*\\/?>(\\s*)){3,}/gi, "<br><br>");
+  formatted = formatted.replace(/<br><br><br>/gi, "<br><br>");
   const targetUsername = TARGET.startsWith("@") ? TARGET.slice(1) : TARGET;
   return formatted + '<br><br><a href="https://t.me/' + targetUsername + '">📢 Follow @' + targetUsername + '</a>';
 }
@@ -160,7 +160,7 @@ async function sendPhotoByUpload(token: string, photoUrl: string, caption?: stri
 }
 
 async function forwardPost(token: string, source: string, post: ChannelPost) {
-  const text = post.text ? formatPostText(post.text, source) : "";
+  const text = post.text ? formatPostText(post.text) : "";
   let deliveredPhotos = 0;
   let firstPhotoCaptionUsed = false;
   const photoErrors: string[] = [];
