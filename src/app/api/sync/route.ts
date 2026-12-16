@@ -11,7 +11,7 @@ const SOURCES = (process.env.SOURCE_CHANNEL_USERNAMES || process.env.SOURCE_CHAN
   .filter(Boolean);
 const TARGET = process.env.TELEGRAM_TARGET_CHAT_ID || "@ETHIO_STUDENTS_PAGE";
 
-type ChannelPost = { id: number; text: string; photos: string[] };
+type ChannelPost = { id: number; text: string; photos: string[]; publishedAt: number };
 
 function required(name: string): string {
   const value = process.env[name];
@@ -35,6 +35,8 @@ async function getLatestPosts(source: string): Promise<ChannelPost[]> {
     const raw = String(post.attr("data-post") || "");
     const id = Number(raw.split("/").pop());
     const text = post.find(".tgme_widget_message_text").text().trim();
+    const datetime = post.find("time").attr("datetime");
+    const publishedAt = datetime ? Date.parse(datetime) : NaN;
     const photos: string[] = [];
 
     post.find(".tgme_widget_message_photo_wrap").each((__, photoElement) => {
@@ -44,7 +46,7 @@ async function getLatestPosts(source: string): Promise<ChannelPost[]> {
       if (url && /^https:\/\//i.test(url) && !photos.includes(url)) photos.push(url);
     });
 
-    if (Number.isSafeInteger(id) && id > 0) posts.push({ id, text, photos });
+    if (Number.isSafeInteger(id) && id > 0 && Number.isFinite(publishedAt)) posts.push({ id, text, photos, publishedAt });
   });
 
   return posts.sort((a, b) => a.id - b.id);
@@ -151,48 +153,46 @@ export async function GET(request: Request) {
   try {
     const token = required("TELEGRAM_BOT_TOKEN");
     const redis = Redis.fromEnv();
-    const results: Array<{ source: string; initialized?: boolean; checked?: number; forwarded?: number; skippedUnsupported?: number; latestPostId?: number; message?: string }> = [];
+    const results: Array<{ source: string; checked?: number; inWindow?: number; forwarded?: number; alreadySent?: number; skippedUnsupported?: number; latestPostId?: number; message?: string }> = [];
+    const windowStart = Date.now() - 24 * 60 * 60 * 1000;
 
     for (const source of SOURCES) {
       const cursorKey = `teleshift:${source}:last_post_id`;
       const posts = await getLatestPosts(source);
 
       if (!posts.length) {
-        results.push({ source, message: "No posts found on the public preview." });
+        results.push({ source, message: "No timestamped posts found on the public preview." });
         continue;
       }
 
       const latestId = posts[posts.length - 1].id;
-      const savedCursor = await redis.get<number>(cursorKey);
-
-      if (savedCursor === null) {
-        await redis.set(cursorKey, latestId);
-        results.push({
-          source,
-          initialized: true,
-          latestPostId: latestId,
-          forwarded: 0,
-          message: "Cursor initialized; existing posts were not copied.",
-        });
-        continue;
-      }
-
-      const pending = posts.filter((post) => post.id > Number(savedCursor));
+      const inWindow = posts.filter((post) => post.publishedAt >= windowStart && post.publishedAt <= Date.now());
       let forwarded = 0;
+      let alreadySent = 0;
       let skippedUnsupported = 0;
 
-      for (const post of pending) {
+      for (const post of inWindow) {
+        const sentKey = `teleshift:${source}:sent:${post.id}`;
+        const wasSent = await redis.get<string>(sentKey);
+
+        if (wasSent) {
+          alreadySent++;
+          continue;
+        }
+
         if (!post.text && !post.photos.length) {
-          await redis.set(cursorKey, post.id);
+          await redis.set(sentKey, "unsupported");
           skippedUnsupported++;
           continue;
         }
+
         await forwardPost(token, source, post);
-        await redis.set(cursorKey, post.id);
+        await redis.set(sentKey, "1");
         forwarded++;
       }
 
-      results.push({ source, checked: posts.length, forwarded, skippedUnsupported, latestPostId: latestId });
+      await redis.set(cursorKey, latestId);
+      results.push({ source, checked: posts.length, inWindow: inWindow.length, forwarded, alreadySent, skippedUnsupported, latestPostId: latestId });
     }
 
     return NextResponse.json({
@@ -200,7 +200,7 @@ export async function GET(request: Request) {
       sources: results,
       totals: {
         forwarded: results.reduce((sum, item) => sum + (item.forwarded || 0), 0),
-        initialized: results.filter((item) => item.initialized).length,
+        alreadySent: results.reduce((sum, item) => sum + (item.alreadySent || 0), 0),
       },
     });
   } catch (error) {
