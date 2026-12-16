@@ -80,7 +80,7 @@ function formatPostText(value: string, source: string): string {
     formatted = formatted.replace(new RegExp("@" + source, "gi"), "t.me/" + destinationUsername);
   }
 
-  formatted = formatted.replace(/https?:\/\/[^\s&lt;&gt;]+/gi, (match) => {
+  formatted = formatted.replace(/https?:\/\/[^\s]+/gi, (match) => {
     const trailing = match.match(/[),.!?;:]+$/)?.[0] || "";
     const url = trailing ? match.slice(0, -trailing.length) : match;
     return '<a href="' + url + '">' + url + "</a>" + trailing;
