@@ -70,3 +70,36 @@ test("retains legacy chunk indices when removing source links across a retry bou
     chunks[1].text.slice(e.offset, e.offset + e.length) === "Tail"));
 });
 
+test("removes source promotions without removing adjacent opportunity content", () => {
+  const c = formatContent(
+    '#Opportunity_Alerts📣🚀 Research fellowship #Research<br>' +
+    'Apply: <a href="https://example.org/apply">https://example.org/apply</a><br>' +
+    'Contact: opportunity_alerts@example.org<br>' +
+    '🙏Follow us👇for more opportunities@opportunity_alerts<br>' +
+    '👉 More opportunities: https://t.me/AUEUUNembasseyevnts<br>' +
+    '#AUEUUNEmbassyEvents📣 Scholarships #Ethiopia',
+    ["opportunity_alerts", "AUEUUNembasseyevnts"]);
+  assert.ok(c.text.includes("🚀 Research fellowship #Research"));
+  assert.ok(c.text.includes("https://example.org/apply"));
+  assert.ok(c.text.includes("opportunity_alerts@example.org"));
+  assert.ok(c.text.includes(" Scholarships #Ethiopia"));
+  assert.doesNotMatch(c.text, /Follow us|More opportunities|Opportunity_Alerts📣|AUEUUNEmbassyEvents|AUEUUNembasseyevnts/i);
+  assert.ok(c.text.endsWith("📢 Follow @ETHIO_STUDENTS_PAGE"));
+  assert.equal(c.entities.at(-1).url, "https://t.me/ETHIO_STUDENTS_PAGE");
+});
+
+test("removes source-linked slogans while preserving external URLs and unrelated hashtags", () => {
+  const c = formatContent(
+    '<b>Application deadline: Monday</b><br>' +
+    '<a href="https://t.me/AUEUUNembasseyevnts">Follow for more opportunities</a><br>' +
+    'Follow for more opportunities: https://t.me/AUEUUNembasseyevnts<br>' +
+    'Read <a href="https://example.org/#Opportunity_Alerts">the guide</a> #UNJobs',
+    ["opportunity_alerts", "AUEUUNembasseyevnts"]);
+  assert.doesNotMatch(c.text, /Follow for more opportunities|t\.me\/AUEUUNembasseyevnts/i);
+  assert.ok(c.text.includes("Application deadline: Monday"));
+  assert.ok(c.text.includes("#UNJobs"));
+  assert.ok(c.entities.some(e => e.url === "https://example.org/#Opportunity_Alerts"));
+  const bold = c.entities.find(e => e.type === "bold");
+  assert.equal(c.text.slice(bold.offset, bold.offset + bold.length), "Application deadline: Monday");
+});
+

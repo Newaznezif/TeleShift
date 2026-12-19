@@ -36,18 +36,66 @@ function removeSourceReferences(text: string, entities: Entity[], sources: reado
   if (!names.length) return { text, entities };
   const removed = new Uint8Array(text.length);
   const protectedUrls: Array<[number, number]> = [];
+  const sourceRefs: Array<[number, number]> = [];
+  const markSource = (start: number, end: number) => {
+    removed.fill(1, start, end);
+    sourceRefs.push([start, end]);
+  };
+  // An email address can contain a source username as its local part.
+  for (const match of text.matchAll(/[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}/g)) {
+    protectedUrls.push([match.index, match.index + match[0].length]);
+  }
   const urls = /(?:https?:\/\/|tg:\/\/|(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\/)[^\s<>"']+/gi;
   for (const match of text.matchAll(urls)) {
-    const raw = match[0].replace(/[.,!?;:)\]}]+$/, "");
+    let raw = match[0].replace(/[.,!?;:)\]}]+$/, "");
+    if (/^(?:tg:|(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\/)/i.test(raw)) {
+      raw = raw.split(/[\p{Extended_Pictographic}\uFE0F]/u)[0];
+    }
     const start = match.index;
     const url = /^(?:https?:|tg:)/i.test(raw) ? raw : "https://" + raw;
-    if (isSourceUrl(url, names)) removed.fill(1, start, start + raw.length);
+    if (isSourceUrl(url, names)) markSource(start, start + raw.length);
     else protectedUrls.push([start, start + raw.length]);
   }
-  const refs = new RegExp("(?<![a-zA-Z0-9_])@?(?:" + names.join("|") + ")(?![a-zA-Z0-9_])(?:/\\d+)?", "gi");
+  const normalized = new Set(names.map(s => s.toLowerCase().replace(/_/g, "")));
+  if (normalized.has("aueuunembasseyevnts")) normalized.add("aueuunembassyevents");
+  for (const match of text.matchAll(/#([a-zA-Z0-9_]+)(?:📣|📢|🔔)\uFE0F?|#([a-zA-Z0-9_]+)/gu)) {
+    const name = (match[1] || match[2]).toLowerCase().replace(/_/g, "");
+    if (normalized.has(name) && !protectedUrls.some(([a, b]) => match.index >= a && match.index < b)) {
+      markSource(match.index, match.index + match[0].length);
+    }
+  }
+  const refs = new RegExp("(?:@|(?<![a-zA-Z0-9_]))(?:" + names.join("|") + ")(?![a-zA-Z0-9_])(?:/\\d+)?", "gi");
   for (const match of text.matchAll(refs)) {
     const start = match.index;
-    if (!protectedUrls.some(([a, b]) => start >= a && start < b)) removed.fill(1, start, start + match[0].length);
+    if (!protectedUrls.some(([a, b]) => start >= a && start < b)) markSource(start, start + match[0].length);
+  }
+  // Only remove promotional wording tied to a source reference, or the explicit
+  // source slogan. Nearby application instructions and other hashtags remain.
+  const slogan = /(?:🙏\uFE0F?\s*)?\bfollow\s+us[\s\p{Extended_Pictographic}\uFE0F]*for\s+more\s+opportunities\b[!:.]?/giu;
+  for (const match of text.matchAll(slogan)) removed.fill(1, match.index, match.index + match[0].length);
+  const promo = /^(?:follow(?:\s+us)?(?:\s+for\s+more\s+opportunities)?|more\s+opportunities|join\s+us(?:\s+today\s+and\s+never\s+miss\s+an\s+opportunity)?)$/iu;
+  for (const e of entities) {
+    if (!e.url || !isSourceUrl(e.url, names)) continue;
+    const label = text.slice(e.offset, e.offset + e.length).trim().replace(/[:!.\s]+$/, "");
+    if (promo.test(label)) removed.fill(1, e.offset, e.offset + e.length);
+    sourceRefs.push([e.offset, e.offset + e.length]);
+  }
+  for (const [start, end] of sourceRefs) {
+    const before = text.slice(Math.max(0, start - 120), start);
+    const prefix = before.match(/(?:[👉📢📣🙏👇🔔💫]\uFE0F?\s*)?\b(?:follow(?:\s+us)?(?:[\s\p{Extended_Pictographic}\uFE0F]*for\s+more\s+opportunities)?|more\s+opportunities|join\s+us(?:\s+today\s+and\s+never\s+miss\s+an\s+opportunity)?)\s*[:：]?\s*[\s\p{Extended_Pictographic}\uFE0F]*$/iu);
+    if (prefix?.index !== undefined) removed.fill(1, start - before.length + prefix.index, start);
+    // A source hashtag or username can be followed immediately by a promo slogan.
+    const after = text.slice(end, end + 100).match(/^[\s\p{Extended_Pictographic}\uFE0F]*\bfollow\s+us[\s\p{Extended_Pictographic}\uFE0F]*for\s+more\s+opportunities\b[!:.]?/iu);
+    if (after) removed.fill(1, end, end + after[0].length);
+  }
+  // Discard empty promotion-only lines, without removing adjacent content.
+  for (const line of text.matchAll(/[^\n]*\n|[^\n]+$/g)) {
+    const start = line.index;
+    const end = start + line[0].length;
+    if (!removed.subarray(start, end).some(Boolean)) continue;
+    let visible = "";
+    for (let i = start; i < end; i++) if (!removed[i]) visible += text[i];
+    if (/^[\s:：,.;!|·•–—\-👉📢📣🙏👇🔔💫\uFE0F]*$/u.test(visible)) removed.fill(1, start, end);
   }
   const offsets = new Uint32Array(text.length + 1);
   let result = "";
@@ -88,7 +136,7 @@ export function formatContent(html: string, sources: readonly string[] = []): Co
     const length = text.length - start;
     const type = styles[tag];
     const href = node.attribs?.href || "";
-    const url = tag === "a" && !isSourceUrl(href, sources) ? safeUrl(href) : undefined;
+    const url = tag === "a" ? safeUrl(href) || (isSourceUrl(href, sources) ? href : undefined) : undefined;
     if (length && type) entities.push({ type, offset: start, length });
     if (length && url) entities.push({ type: "text_link", offset: start, length, url });
     if (block) newline();
