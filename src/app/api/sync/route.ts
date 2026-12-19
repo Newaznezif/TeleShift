@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { Redis } from "@upstash/redis";
 import * as cheerio from "cheerio";
-import { formatContent, splitContent, type Content } from "@/format";
+import { captionForPhoto, formatContent, splitForwardContent, type Content } from "@/format";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 
 export const runtime = "nodejs";
@@ -132,22 +132,23 @@ async function preparePhoto(url: string, caption?: Content): Promise<FormData> {
 async function forward(token: string, source: string, post: Post, redis: Redis, deadline: number) {
   const base = "teleshift:" + source + ":sent:" + post.id;
   const textKey = base + ":text";
-  const content = formatContent(post.html);
+  const content = formatContent(post.html, SOURCES);
   let textDone = await componentSent(redis, textKey);
   for (const [index, url] of post.photos.entries()) {
     checkBudget(deadline);
     const key = base + ":photo:" + index;
     if (await componentSent(redis, key)) continue;
-    const caption = !textDone && index === 0 && content.text.length <= 1024 ? content : undefined;
+    const caption = captionForPhoto(content, index, textDone);
     const form = await preparePhoto(url, caption);
     await deliver(redis, key, () => telegram(token, "sendPhoto", form, deadline), deadline, caption ? textKey : undefined);
     if (caption) textDone = true;
   }
   if (!textDone) {
-    const chunks = splitContent(content);
+    const chunks = splitForwardContent(post.html, SOURCES);
     for (const [index, chunk] of chunks.entries()) {
       const key = base + ":text:chunk:" + index;
       if (await componentSent(redis, key)) continue;
+      if (!chunk.text.trim()) { await redis.set(key, "1"); continue; }
       await deliver(redis, key, () => telegram(token, "sendMessage", { chat_id: TARGET, text: chunk.text, entities: chunk.entities }, deadline), deadline);
     }
     await redis.set(textKey, "1");

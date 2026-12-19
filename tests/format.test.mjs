@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { formatContent, splitContent, cleanUnicode } from "../src/format.ts";
+import { captionForPhoto, formatContent, splitContent, splitForwardContent, cleanUnicode } from "../src/format.ts";
 
 test("preserves formatting, links and line breaks with a clickable footer", () => {
   const c = formatContent('<b>News</b><br><i>Second</i> <u>line</u> <a href="https://example.org/">link</a>');
@@ -21,5 +21,52 @@ test("splits long messages without losing text or breaking surrogate pairs", () 
   assert.equal(chunks.map(x => x.text).join(""), c.text);
   assert.ok(chunks.every(x => x.text.length <= 4096 && x.text.isWellFormed()));
   assert.ok(chunks.every(x => x.entities.every(e => e.offset + e.length <= x.text.length)));
+});
+
+test("removes source URLs, usernames and source link entities while retaining external links", () => {
+  const sources = ["opportunity_alerts", "AUEUUNembasseyevnts"];
+  const c = formatContent(
+    '<b>News</b> @Opportunity_Alerts https://t.me/s/opportunity_alerts/123?single ' +
+    'telegram.me/AUEUUNembasseyevnts/456 AUEUUNembasseyevnts ' +
+    '<a href="https://t.me/opportunity_alerts/123">Original</a> ' +
+    '<a href="https://example.org/apply"><i>Apply</i></a>', sources);
+  assert.doesNotMatch(c.text, /opportunity_alerts|AUEUUNembasseyevnts|telegram\.me/i);
+  assert.deepEqual(c.entities.filter(e => e.type === "text_link").map(e => e.url),
+    ["https://example.org/apply", "https://t.me/ETHIO_STUDENTS_PAGE"]);
+  const italic = c.entities.find(e => e.type === "italic");
+  assert.equal(c.text.slice(italic.offset, italic.offset + italic.length), "Apply");
+  assert.ok(c.text.endsWith("📢 Follow @ETHIO_STUDENTS_PAGE"));
+});
+
+test("removes visible source links even inside formatting without shifting other entities", () => {
+  const c = formatContent('<b>@opportunity_alerts</b> <u>Deadline</u> ' +
+    '<a href="tg://resolve?domain=opportunity_alerts">View</a> t.me/opportunity_alerts/42',
+    ["opportunity_alerts"]);
+  assert.doesNotMatch(c.text, /opportunity_alerts|t\.me\/opportunity/i);
+  const underline = c.entities.find(e => e.type === "underline");
+  assert.equal(c.text.slice(underline.offset, underline.offset + underline.length), "Deadline");
+  assert.equal(c.entities.filter(e => e.type === "text_link").length, 1);
+});
+
+test("caption includes footer at the limit and falls back without truncating", () => {
+  const footerLength = Array.from(formatContent("").text).length;
+  const fits = formatContent("📢".repeat(1024 - footerLength - 2));
+  const exceeds = formatContent("📢".repeat(1024 - footerLength - 1));
+  assert.equal(Array.from(fits.text).length, 1024);
+  assert.equal(captionForPhoto(fits, 0, false), fits);
+  assert.equal(captionForPhoto(exceeds, 0, false), undefined);
+  assert.equal(captionForPhoto(fits, 1, false), undefined);
+  assert.equal(captionForPhoto(fits, 0, true), undefined);
+  assert.equal(splitContent(exceeds).map(c => c.text).join(""), exceeds.text);
+});
+
+test("retains legacy chunk indices when removing source links across a retry boundary", () => {
+  const prefix = "x".repeat(4090) + " ";
+  const chunks = splitForwardContent(prefix + 'https://t.me/opportunity_alerts/123 <b>Tail</b>', ["opportunity_alerts"]);
+  assert.equal(chunks[0].text, prefix);
+  assert.doesNotMatch(chunks.map(c => c.text).join(""), /t\.me\/opportunity_alerts/);
+  assert.ok(chunks[1].text.includes("Tail"));
+  assert.ok(chunks[1].entities.some(e => e.type === "bold" &&
+    chunks[1].text.slice(e.offset, e.offset + e.length) === "Tail"));
 });
 
