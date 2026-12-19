@@ -89,8 +89,8 @@ async function telegramCall(token: string, method: string, payload: Record<strin
 function sanitizeUtf8(value: string): string {
   // Replace malformed UTF-16 surrogate code units before sending JSON to Telegram.
   return value
-    .replace(/[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])/g, "\\uFFFD")
-    .replace(/(^|[^\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/g, "$1\\uFFFD");
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, "\uFFFD")
+    .replace(/(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "$1\uFFFD");
 }
 
 function formatPostText(value: string): string {
