@@ -24,8 +24,6 @@ async function getLatestPosts(source: string): Promise<ChannelPost[]> {
   const windowStart = Date.now() - 24 * 60 * 60 * 1000;
   let before: number | undefined;
 
-  // Telegram's public preview is paginated. Walk backwards until we reach
-  // posts older than 24 hours, with a hard page cap to bound each cron run.
   for (let page = 0; page < 20; page++) {
     const url = new URL(`https://t.me/s/${encodeURIComponent(source)}`);
     if (before) url.searchParams.set("before", String(before));
@@ -53,9 +51,9 @@ async function getLatestPosts(source: string): Promise<ChannelPost[]> {
 
       post.find(".tgme_widget_message_photo_wrap").each((__, photoElement) => {
         const style = String($(photoElement).attr("style") || "");
-        const match = style.match(/background-image\s*:\s*url\((['"]?)(.*?)\1\)/i);
+        const match = style.match(/background-image\\s*:\\s*url\\((['"]?)(.*?)\\1\\)/i);
         const photoUrl = match?.[2];
-        if (photoUrl && /^https:\/\//i.test(photoUrl) && !photos.includes(photoUrl)) photos.push(photoUrl);
+        if (photoUrl && /^https:\\/\\//i.test(photoUrl) && !photos.includes(photoUrl)) photos.push(photoUrl);
       });
 
       if (Number.isSafeInteger(id) && id > 0 && Number.isFinite(publishedAt)) {
@@ -87,14 +85,12 @@ async function telegramCall(token: string, method: string, payload: Record<strin
 }
 
 function sanitizeUtf8(value: string): string {
-  // Replace malformed UTF-16 surrogate code units before sending JSON to Telegram.
   return value
-    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, "\uFFFD")
-    .replace(/(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "$1\uFFFD");
+    .replace(/[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])/g, "\\uFFFD")
+    .replace(/(^|[^\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/g, "$1\\uFFFD");
 }
 
 function formatPostText(value: string): string {
-  // Preserve Telegram formatting and links while removing preview-only markup.
   const $ = cheerio.load(`<div id="message-root">${value}</div>`, null, false);
   const root = $("#message-root");
   const allowed = new Set(["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "blockquote", "br"]);
@@ -110,28 +106,25 @@ function formatPostText(value: string): string {
     if (!allowed.has(tag)) { node.replaceWith(node.contents()); return; }
     const href = tag === "a" ? String(node.attr("href") || "") : "";
     for (const attribute of Object.keys(element.attribs || {})) node.removeAttr(attribute);
-    if (tag === "a" && href.startsWith("https://")) node.attr("href", href);
-    if (tag === "a" && href.startsWith("http://")) node.attr("href", href);
+    if (tag === "a" && /^https?:\\/\\//i.test(href)) node.attr("href", href);
   });
+
   let formatted = root.html() || "";
-  formatted = formatted.replace(/<br><br><br>/gi, "<br><br>");
+  // Telegram HTML does not support <br>; use literal newlines instead.
+  formatted = formatted.replace(/<br\\s*\\/?\\s*>/gi, "\\n");
+  formatted = formatted.replace(/\\n{3,}/g, "\\n\\n").trim();
+
   const targetUsername = TARGET.startsWith("@") ? TARGET.slice(1) : TARGET;
-  return sanitizeUtf8(formatted + '<br><br><a href="https://t.me/' + targetUsername + '">📢 Follow @' + targetUsername + '</a>');
+  return sanitizeUtf8(formatted + "\\n\\n<a href=\"https://t.me/" + targetUsername + "\">📢 Follow @" + targetUsername + "</a>");
 }
 
 async function sendPhotoByUpload(token: string, photoUrl: string, caption?: string) {
   const imageResponse = await fetch(photoUrl, {
-    headers: {
-      "user-agent": "Mozilla/5.0 (compatible; TeleShift/1.0)",
-      referer: "https://t.me/",
-    },
+    headers: { "user-agent": "Mozilla/5.0 (compatible; TeleShift/1.0)", referer: "https://t.me/" },
     cache: "no-store",
     signal: AbortSignal.timeout(20000),
   });
-
-  if (!imageResponse.ok) {
-    throw new Error(`Source image returned HTTP ${imageResponse.status}`);
-  }
+  if (!imageResponse.ok) throw new Error(`Source image returned HTTP ${imageResponse.status}`);
 
   const contentType = imageResponse.headers.get("content-type") || "";
   if (!contentType.toLowerCase().startsWith("image/")) {
@@ -169,8 +162,6 @@ async function forwardPost(token: string, source: string, post: ChannelPost, red
   let textDelivered = Boolean(await redis.get<string>(textKey));
   const photoErrors: string[] = [];
 
-  // Track each photo independently. If one later operation fails, successful
-  // photos and captions are not sent again on the next scheduled run.
   for (const [index, photo] of post.photos.entries()) {
     const photoKey = `${baseKey}:photo:${index}`;
     if (await redis.get<string>(photoKey)) continue;
@@ -190,8 +181,6 @@ async function forwardPost(token: string, source: string, post: ChannelPost, red
     }
   }
 
-  // Send long captions or text-only posts separately. Sanitize malformed
-  // surrogate characters before JSON encoding for Telegram's UTF-8 API.
   if (text && !textDelivered) {
     const safeText = sanitizeUtf8(text);
     await telegramCall(token, "sendMessage", {
@@ -204,9 +193,7 @@ async function forwardPost(token: string, source: string, post: ChannelPost, red
     textDelivered = true;
   }
 
-  if (photoErrors.length) {
-    throw new Error(`Some photos for @${source}/${post.id} failed: ${photoErrors.join("; ")}`);
-  }
+  if (photoErrors.length) throw new Error(`Some photos for @${source}/${post.id} failed: ${photoErrors.join("; ")}`);
   if (!text && post.photos.length) {
     const deliveredCount = await Promise.all(
       post.photos.map((_, index) => redis.get<string>(`${baseKey}:photo:${index}`))
@@ -216,6 +203,7 @@ async function forwardPost(token: string, source: string, post: ChannelPost, red
     }
   }
 }
+
 export async function GET(request: Request) {
   const secret = process.env.CRON_SECRET;
   if (!secret || request.headers.get("authorization") !== `Bearer ${secret}`) {
@@ -231,7 +219,6 @@ export async function GET(request: Request) {
     for (const source of SOURCES) {
       const cursorKey = `teleshift:${source}:last_post_id`;
       const posts = await getLatestPosts(source);
-
       if (!posts.length) {
         results.push({ source, message: "No timestamped posts found on the public preview." });
         continue;
@@ -246,11 +233,7 @@ export async function GET(request: Request) {
       for (const post of inWindow) {
         const sentKey = `teleshift:${source}:sent:${post.id}`;
         const wasSent = await redis.get<string>(sentKey);
-
-        if (wasSent) {
-          alreadySent++;
-          continue;
-        }
+        if (wasSent) { alreadySent++; continue; }
 
         if (!post.text && !post.photos.length) {
           await redis.set(sentKey, "unsupported");
