@@ -45,7 +45,8 @@ async function getLatestPosts(source: string): Promise<ChannelPost[]> {
       const post = $(element);
       const raw = String(post.attr("data-post") || "");
       const id = Number(raw.split("/").pop());
-      const text = post.find(".tgme_widget_message_text").html()?.trim() || "";
+      const textNode = post.find(".tgme_widget_message_text");
+      const text = (textNode.html() || textNode.text() || "").trim();
       const datetime = post.find("time").attr("datetime");
       const publishedAt = datetime ? Date.parse(datetime) : NaN;
       const photos: string[] = [];
@@ -85,6 +86,13 @@ async function telegramCall(token: string, method: string, payload: Record<strin
   return result;
 }
 
+function sanitizeUtf8(value: string): string {
+  // Replace malformed UTF-16 surrogate code units before sending JSON to Telegram.
+  return value
+    .replace(/[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])/g, "\\uFFFD")
+    .replace(/(^|[^\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/g, "$1\\uFFFD");
+}
+
 function formatPostText(value: string): string {
   // Preserve Telegram formatting and links while removing preview-only markup.
   const $ = cheerio.load(`<div id="message-root">${value}</div>`, null, false);
@@ -108,7 +116,7 @@ function formatPostText(value: string): string {
   let formatted = root.html() || "";
   formatted = formatted.replace(/<br><br><br>/gi, "<br><br>");
   const targetUsername = TARGET.startsWith("@") ? TARGET.slice(1) : TARGET;
-  return formatted + '<br><br><a href="https://t.me/' + targetUsername + '">📢 Follow @' + targetUsername + '</a>';
+  return sanitizeUtf8(formatted + '<br><br><a href="https://t.me/' + targetUsername + '">📢 Follow @' + targetUsername + '</a>');
 }
 
 async function sendPhotoByUpload(token: string, photoUrl: string, caption?: string) {
@@ -154,40 +162,60 @@ async function sendPhotoByUpload(token: string, photoUrl: string, caption?: stri
   }
 }
 
-async function forwardPost(token: string, source: string, post: ChannelPost) {
+async function forwardPost(token: string, source: string, post: ChannelPost, redis: Redis) {
   const text = post.text ? formatPostText(post.text) : "";
-  let deliveredPhotos = 0;
-  let firstPhotoCaptionUsed = false;
+  const baseKey = `teleshift:${source}:sent:${post.id}`;
+  const textKey = `${baseKey}:text`;
+  let textDelivered = Boolean(await redis.get<string>(textKey));
   const photoErrors: string[] = [];
 
-  for (const photo of post.photos) {
-    const caption = !firstPhotoCaptionUsed && text.length <= 1024 ? text : undefined;
+  // Track each photo independently. If one later operation fails, successful
+  // photos and captions are not sent again on the next scheduled run.
+  for (const [index, photo] of post.photos.entries()) {
+    const photoKey = `${baseKey}:photo:${index}`;
+    if (await redis.get<string>(photoKey)) continue;
+
+    const caption = !textDelivered && text && text.length <= 1024 ? text : undefined;
     try {
       await sendPhotoByUpload(token, photo, caption);
-      deliveredPhotos++;
-      if (caption) firstPhotoCaptionUsed = true;
+      await redis.set(photoKey, "1");
+      if (caption) {
+        await redis.set(textKey, "1");
+        textDelivered = true;
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unknown photo error";
       photoErrors.push(message);
-      console.error(`TeleShift photo forwarding failed for @${source}/${post.id}:`, message);
+      console.error(`TeleShift photo forwarding failed for @${source}/${post.id} photo ${index}:`, message);
     }
   }
 
-  // If every image failed, preserve the announcement text rather than losing the post.
-  if (text && (!deliveredPhotos || text.length > 1024)) {
+  // Send long captions or text-only posts separately. Sanitize malformed
+  // surrogate characters before JSON encoding for Telegram's UTF-8 API.
+  if (text && !textDelivered) {
+    const safeText = sanitizeUtf8(text);
     await telegramCall(token, "sendMessage", {
       chat_id: TARGET,
-      text: text.length > 3900 ? text.slice(0, 3890) + "…" : text,
+      text: safeText.length > 3900 ? safeText.slice(0, 3890) + "…" : safeText,
       parse_mode: "HTML",
       disable_web_page_preview: false,
     });
+    await redis.set(textKey, "1");
+    textDelivered = true;
   }
 
-  if (!text && !deliveredPhotos) {
-    throw new Error(`All ${post.photos.length} photo uploads failed: ${photoErrors.join("; ")}`);
+  if (photoErrors.length) {
+    throw new Error(`Some photos for @${source}/${post.id} failed: ${photoErrors.join("; ")}`);
+  }
+  if (!text && post.photos.length) {
+    const deliveredCount = await Promise.all(
+      post.photos.map((_, index) => redis.get<string>(`${baseKey}:photo:${index}`))
+    );
+    if (deliveredCount.some((value) => !value)) {
+      throw new Error(`Not all photos for @${source}/${post.id} were delivered`);
+    }
   }
 }
-
 export async function GET(request: Request) {
   const secret = process.env.CRON_SECRET;
   if (!secret || request.headers.get("authorization") !== `Bearer ${secret}`) {
@@ -230,7 +258,7 @@ export async function GET(request: Request) {
           continue;
         }
 
-        await forwardPost(token, source, post);
+        await forwardPost(token, source, post, redis);
         await redis.set(sentKey, "1");
         forwarded++;
       }
