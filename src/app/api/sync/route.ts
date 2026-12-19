@@ -13,7 +13,19 @@ const SOURCES = [...new Set((process.env.SOURCE_CHANNEL_USERNAMES ||
   .split(",").map(s => s.trim().replace(/^@/, "")).filter(Boolean))];
 const TARGET = process.env.TELEGRAM_TARGET_CHAT_ID || "@ETHIO_STUDENTS_PAGE";
 type Post = { id: number; html: string; photos: string[] };
-class TelegramRejected extends Error {}
+class TelegramRejected extends Error {
+  constructor(message: string, public retryAfter?: number) { super(message); }
+}
+
+async function reserveSend(redis: Redis) {
+  const cooldown = await redis.get<number>("teleshift:telegram:cooldown");
+  if (cooldown) throw new Error("Telegram rate limit cooldown active; retry on next sync");
+  const until = Date.now() + 5000;
+  while (!(await redis.set("teleshift:telegram:pace", "1", { nx: true, px: 1200 }))) {
+    if (Date.now() >= until) throw new Error("Telegram send pacing busy; retry on next sync");
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+}
 
 async function componentSent(redis: Redis, key: string): Promise<boolean> {
   const value = await redis.get<string>(key);
@@ -22,10 +34,14 @@ async function componentSent(redis: Redis, key: string): Promise<boolean> {
 }
 
 async function deliver(redis: Redis, key: string, send: () => Promise<void>, extra?: string) {
+  await reserveSend(redis);
   await redis.set(key, "pending");
   try { await send(); }
   catch (error) {
-    if (error instanceof TelegramRejected) await redis.del(key);
+    if (error instanceof TelegramRejected) {
+      if (error.retryAfter) await redis.set("teleshift:telegram:cooldown", "1", { ex: error.retryAfter });
+      await redis.del(key);
+    }
     throw error;
   }
   await redis.mset(extra ? { [key]: "1", [extra]: "1" } : { [key]: "1" });
@@ -85,8 +101,10 @@ async function telegram(token: string, method: string, body: object | FormData) 
       }), signal: AbortSignal.timeout(20000)
     });
   } catch { throw new Error("Telegram " + method + " network failure; delivery outcome may be unknown"); }
-  const result = await response.json() as { ok: boolean; description?: string };
-  if (!response.ok || !result.ok) throw new TelegramRejected("Telegram " + method + ": " + (result.description || response.status));
+  const result = await response.json() as { ok: boolean; description?: string; parameters?: { retry_after?: number } };
+  if (!response.ok || !result.ok) throw new TelegramRejected("Telegram " + method + ": " + (result.description || response.status),
+    response.status === 429 && Number.isSafeInteger(result.parameters?.retry_after) && (result.parameters?.retry_after || 0) > 0
+      ? result.parameters?.retry_after : undefined);
 }
 
 async function preparePhoto(url: string, caption?: Content): Promise<FormData> {
