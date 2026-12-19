@@ -26,6 +26,6 @@ jobs:
             exit 1
           fi
           curl --fail-with-body --silent --show-error \
-            --retry 2 --retry-all-errors --retry-delay 5 --max-time 45 \
+            --max-time 45 \
             -H "Authorization: Bearer $CRON_SECRET" \
             "https://teleshift.vercel.app/api/sync"
