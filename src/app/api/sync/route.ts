@@ -1,266 +1,187 @@
 import { NextResponse } from "next/server";
 import { Redis } from "@upstash/redis";
 import * as cheerio from "cheerio";
+import { formatContent, splitContent, type Content } from "@/format";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
-const SOURCES = (process.env.SOURCE_CHANNEL_USERNAMES || process.env.SOURCE_CHANNEL_USERNAME || "opportunity_alerts")
-  .split(",")
-  .map((name) => name.trim().replace(/^@/, ""))
-  .filter(Boolean);
+const SOURCES = [...new Set((process.env.SOURCE_CHANNEL_USERNAMES ||
+  ((process.env.SOURCE_CHANNEL_USERNAME || "opportunity_alerts") + ",AUEUUNembasseyevnts"))
+  .split(",").map(s => s.trim().replace(/^@/, "")).filter(Boolean))];
 const TARGET = process.env.TELEGRAM_TARGET_CHAT_ID || "@ETHIO_STUDENTS_PAGE";
+type Post = { id: number; html: string; photos: string[] };
+class TelegramRejected extends Error {}
 
-type ChannelPost = { id: number; text: string; photos: string[]; publishedAt: number };
-
-function required(name: string): string {
-  const value = process.env[name];
-  if (!value) throw new Error(`Missing environment variable: ${name}`);
-  return value;
+async function componentSent(redis: Redis, key: string): Promise<boolean> {
+  const value = await redis.get<string>(key);
+  if (value === "pending") throw new Error("Delivery outcome requires reconciliation for " + key);
+  return Boolean(value);
 }
 
-async function getLatestPosts(source: string): Promise<ChannelPost[]> {
-  const posts = new Map<number, ChannelPost>();
-  const windowStart = Date.now() - 24 * 60 * 60 * 1000;
+async function deliver(redis: Redis, key: string, send: () => Promise<void>, extra?: string) {
+  await redis.set(key, "pending");
+  try { await send(); }
+  catch (error) {
+    if (error instanceof TelegramRejected) await redis.del(key);
+    throw error;
+  }
+  await redis.mset(extra ? { [key]: "1", [extra]: "1" } : { [key]: "1" });
+}
+
+function authorized(request: Request): boolean {
+  const secret = process.env.CRON_SECRET;
+  if (!secret) return false;
+  const actual = Buffer.from(request.headers.get("authorization") || "");
+  const expected = Buffer.from("Bearer " + secret);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+async function getPosts(source: string, cursor: number | null): Promise<Post[]> {
+  if (!/^[a-zA-Z0-9_]+$/.test(source)) throw new Error("Invalid source username");
+  const posts = new Map<number, Post>();
   let before: number | undefined;
-
   for (let page = 0; page < 20; page++) {
-    const url = new URL(`https://t.me/s/${encodeURIComponent(source)}`);
+    const url = new URL("https://t.me/s/" + source);
     if (before) url.searchParams.set("before", String(before));
-
-    const response = await fetch(url.toString(), {
-      headers: { "user-agent": "Mozilla/5.0 (compatible; TeleShift/1.0)" },
-      cache: "no-store",
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!response.ok) throw new Error(`Source @${source} returned HTTP ${response.status}`);
-
+    const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(12000),
+      headers: { "user-agent": "Mozilla/5.0 (compatible; TeleShift/1.0)" } });
+    if (!response.ok) throw new Error("Source HTTP " + response.status);
     const $ = cheerio.load(await response.text());
-    let oldestId = Number.POSITIVE_INFINITY;
-    let oldestTimestamp = Number.POSITIVE_INFINITY;
-
+    let oldest = Infinity;
     $(".tgme_widget_message[data-post]").each((_, element) => {
-      const post = $(element);
-      const raw = String(post.attr("data-post") || "");
-      const id = Number(raw.split("/").pop());
-      const textNode = post.find(".tgme_widget_message_text");
-      const text = (textNode.html() || textNode.text() || "").trim();
-      const datetime = post.find("time").attr("datetime");
-      const publishedAt = datetime ? Date.parse(datetime) : NaN;
+      const node = $(element);
+      const match = String(node.attr("data-post") || "").match(/^([^/]+)\/(\d+)$/);
+      if (!match || match[1].toLowerCase() !== source.toLowerCase()) return;
+      const id = Number(match[2]);
+      if (!Number.isSafeInteger(id) || id <= 0) return;
+      oldest = Math.min(oldest, id);
+      if (cursor !== null && id <= cursor) return;
+      const html = node.find(".tgme_widget_message_text").first().html() || "";
       const photos: string[] = [];
-
-      post.find(".tgme_widget_message_photo_wrap").each((__, photoElement) => {
-        const style = String($(photoElement).attr("style") || "");
-        const match = style.match(/background-image\s*:\s*url\((['"]?)(.*?)\1\)/i);
-        const photoUrl = match?.[2];
-        if (photoUrl && /^https:\/\//i.test(photoUrl) && !photos.includes(photoUrl)) photos.push(photoUrl);
+      node.find(".tgme_widget_message_photo_wrap").each((__, photo) => {
+        const style = $(photo).attr("style") || "";
+        const image = style.match(/background-image\s*:\s*url\((['"]?)(.*?)\1\)/i)?.[2];
+        if (image && /^https:\/\/[^/]+/i.test(image) && !photos.includes(image)) photos.push(image);
       });
-
-      if (Number.isSafeInteger(id) && id > 0 && Number.isFinite(publishedAt)) {
-        posts.set(id, { id, text, photos, publishedAt });
-        if (id < oldestId) oldestId = id;
-        if (publishedAt < oldestTimestamp) oldestTimestamp = publishedAt;
-      }
+      posts.set(id, { id, html, photos });
     });
-
-    if (!Number.isFinite(oldestId) || oldestTimestamp < windowStart) break;
-    before = oldestId;
+    if (!Number.isFinite(oldest)) throw new Error("No identifiable posts in public preview");
+    if (cursor === null || oldest <= cursor) return [...posts.values()].sort((a,b) => a.id-b.id);
+    if (before !== undefined && oldest >= before) throw new Error("Source pagination stalled");
+    before = oldest;
   }
-
-  return [...posts.values()].sort((a, b) => a.id - b.id);
+  throw new Error("Source pagination limit reached; cursor retained");
 }
 
-async function telegramCall(token: string, method: string, payload: Record<string, unknown>) {
-  const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(20000),
-  });
-  const result = await response.json();
-  if (!response.ok || !result.ok) {
-    throw new Error(`Telegram ${method} failed: ${result.description || response.status}`);
-  }
-  return result;
+async function telegram(token: string, method: string, body: object | FormData) {
+  let response: Response;
+  try {
+    response = await fetch("https://api.telegram.org/bot" + token + "/" + method, {
+      method: "POST", ...(body instanceof FormData ? { body } : {
+        headers: { "content-type": "application/json" }, body: JSON.stringify(body)
+      }), signal: AbortSignal.timeout(20000)
+    });
+  } catch { throw new Error("Telegram " + method + " network failure; delivery outcome may be unknown"); }
+  const result = await response.json() as { ok: boolean; description?: string };
+  if (!response.ok || !result.ok) throw new TelegramRejected("Telegram " + method + ": " + (result.description || response.status));
 }
 
-function sanitizeUtf8(value: string): string {
-  return value
-    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, "\uFFFD")
-    .replace(/(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "$1\uFFFD");
-}
-
-function formatPostText(value: string): string {
-  const $ = cheerio.load(`<div id="message-root">${value}</div>`, null, false);
-  const root = $("#message-root");
-  const allowed = new Set(["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "blockquote", "br"]);
-  root.find("div, p").each((_, element) => {
-    const node = $(element);
-    node.before("<br>");
-    node.after("<br>");
-    node.replaceWith(node.contents());
-  });
-  root.find("*").toArray().forEach((element) => {
-    const node = $(element);
-    const tag = (element as { tagName?: string }).tagName?.toLowerCase() || "";
-    if (!allowed.has(tag)) { node.replaceWith(node.contents()); return; }
-    const href = tag === "a" ? String(node.attr("href") || "") : "";
-    for (const attribute of Object.keys(element.attribs || {})) node.removeAttr(attribute);
-    if (tag === "a" && /^https?:\/\//i.test(href)) node.attr("href", href);
-  });
-
-  let formatted = root.html() || "";
-  // Telegram HTML does not support <br>; use literal newlines instead.
-  formatted = formatted.replace(/<br\s*\/?\s*>/gi, "\n");
-  formatted = formatted.replace(/\n{3,}/g, "\n\n").trim();
-
-  const targetUsername = TARGET.startsWith("@") ? TARGET.slice(1) : TARGET;
-  return sanitizeUtf8(formatted + "\n\n<a href=\"https://t.me/" + targetUsername + "\">📢 Follow @" + targetUsername + "</a>");
-}
-
-async function sendPhotoByUpload(token: string, photoUrl: string, caption?: string) {
-  const imageResponse = await fetch(photoUrl, {
-    headers: { "user-agent": "Mozilla/5.0 (compatible; TeleShift/1.0)", referer: "https://t.me/" },
-    cache: "no-store",
-    signal: AbortSignal.timeout(20000),
-  });
-  if (!imageResponse.ok) throw new Error(`Source image returned HTTP ${imageResponse.status}`);
-
-  const contentType = imageResponse.headers.get("content-type") || "";
-  if (!contentType.toLowerCase().startsWith("image/")) {
-    throw new Error(`Source URL did not return an image (${contentType || "unknown content type"})`);
-  }
-
-  const image = await imageResponse.blob();
-  if (!image.size || image.size > 10 * 1024 * 1024) {
-    throw new Error(`Image size is invalid or exceeds Telegram's 10 MB limit (${image.size} bytes)`);
-  }
-
+async function preparePhoto(url: string, caption?: Content): Promise<FormData> {
+  const response = await fetch(url, { cache: "no-store", headers: { referer: "https://t.me/" }, signal: AbortSignal.timeout(15000) });
+  if (!response.ok || !response.headers.get("content-type")?.startsWith("image/")) throw new Error("Source photo unavailable");
+  const blob = await response.blob();
+  if (!blob.size || blob.size > 10 * 1024 * 1024) throw new Error("Photo exceeds Telegram size limit or is empty");
   const form = new FormData();
   form.append("chat_id", TARGET);
-  form.append("photo", image, "teleshift-image.jpg");
+  form.append("photo", blob, "photo.jpg");
   if (caption) {
-    form.append("caption", caption);
-    form.append("parse_mode", "HTML");
+    form.append("caption", caption.text);
+    form.append("caption_entities", JSON.stringify(caption.entities));
   }
-
-  const response = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
-    method: "POST",
-    body: form,
-    signal: AbortSignal.timeout(30000),
-  });
-  const result = await response.json();
-  if (!response.ok || !result.ok) {
-    throw new Error(`Telegram sendPhoto upload failed: ${result.description || response.status}`);
-  }
+  return form;
 }
 
-async function forwardPost(token: string, source: string, post: ChannelPost, redis: Redis) {
-  const text = post.text ? formatPostText(post.text) : "";
-  const baseKey = `teleshift:${source}:sent:${post.id}`;
-  const textKey = `${baseKey}:text`;
-  let textDelivered = Boolean(await redis.get<string>(textKey));
-  const photoErrors: string[] = [];
-
-  for (const [index, photo] of post.photos.entries()) {
-    const photoKey = `${baseKey}:photo:${index}`;
-    if (await redis.get<string>(photoKey)) continue;
-
-    const caption = !textDelivered && text && text.length <= 1024 ? text : undefined;
-    try {
-      await sendPhotoByUpload(token, photo, caption);
-      await redis.set(photoKey, "1");
-      if (caption) {
-        await redis.set(textKey, "1");
-        textDelivered = true;
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown photo error";
-      photoErrors.push(message);
-      console.error(`TeleShift photo forwarding failed for @${source}/${post.id} photo ${index}:`, message);
-    }
+async function forward(token: string, source: string, post: Post, redis: Redis) {
+  const base = "teleshift:" + source + ":sent:" + post.id;
+  const textKey = base + ":text";
+  const content = formatContent(post.html);
+  let textDone = await componentSent(redis, textKey);
+  for (const [index, url] of post.photos.entries()) {
+    const key = base + ":photo:" + index;
+    if (await componentSent(redis, key)) continue;
+    const caption = !textDone && index === 0 && content.text.length <= 1024 ? content : undefined;
+    const form = await preparePhoto(url, caption);
+    await deliver(redis, key, () => telegram(token, "sendPhoto", form), caption ? textKey : undefined);
+    if (caption) textDone = true;
   }
-
-  if (text && !textDelivered) {
-    const safeText = sanitizeUtf8(text);
-    await telegramCall(token, "sendMessage", {
-      chat_id: TARGET,
-      text: safeText.length > 3900 ? safeText.slice(0, 3890) + "…" : safeText,
-      parse_mode: "HTML",
-      disable_web_page_preview: false,
-    });
+  if (!textDone) {
+    const chunks = splitContent(content);
+    for (const [index, chunk] of chunks.entries()) {
+      const key = base + ":text:chunk:" + index;
+      if (await componentSent(redis, key)) continue;
+      await deliver(redis, key, () => telegram(token, "sendMessage", { chat_id: TARGET, text: chunk.text, entities: chunk.entities }));
+    }
     await redis.set(textKey, "1");
-    textDelivered = true;
   }
-
-  if (photoErrors.length) throw new Error(`Some photos for @${source}/${post.id} failed: ${photoErrors.join("; ")}`);
-  if (!text && post.photos.length) {
-    const deliveredCount = await Promise.all(
-      post.photos.map((_, index) => redis.get<string>(`${baseKey}:photo:${index}`))
-    );
-    if (deliveredCount.some((value) => !value)) {
-      throw new Error(`Not all photos for @${source}/${post.id} were delivered`);
-    }
-  }
+  await redis.set(base, "1");
 }
 
 export async function GET(request: Request) {
-  const secret = process.env.CRON_SECRET;
-  if (!secret || request.headers.get("authorization") !== `Bearer ${secret}`) {
-    return NextResponse.json({ ok: false, error: "Unauthorized" }, { status: 401 });
-  }
-
-  try {
-    const token = required("TELEGRAM_BOT_TOKEN");
-    const redis = Redis.fromEnv();
-    const results: Array<{ source: string; checked?: number; inWindow?: number; forwarded?: number; alreadySent?: number; skippedUnsupported?: number; latestPostId?: number; message?: string }> = [];
-    const windowStart = Date.now() - 24 * 60 * 60 * 1000;
-
-    for (const source of SOURCES) {
-      const cursorKey = `teleshift:${source}:last_post_id`;
-      const posts = await getLatestPosts(source);
-      if (!posts.length) {
-        results.push({ source, message: "No timestamped posts found on the public preview." });
+  if (!authorized(request)) return NextResponse.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) return NextResponse.json({ ok: false, error: "Missing bot token" }, { status: 500 });
+  const redis = Redis.fromEnv();
+  const results: Array<Record<string, unknown>> = [];
+  for (const source of SOURCES) {
+    const lock = "teleshift:" + source + ":sync_lock";
+    const owner = randomUUID();
+    let acquired = false;
+    try {
+      acquired = Boolean(await redis.set(lock, owner, { nx: true, ex: 120 }));
+      if (!acquired) { results.push({ source, busy: true }); continue; }
+      const cursorKey = "teleshift:" + source + ":last_post_id";
+      const raw = await redis.get<number | string>(cursorKey);
+      const cursor = raw === null ? null : Number(raw);
+      if (cursor !== null && (!Number.isSafeInteger(cursor) || cursor <= 0)) throw new Error("Invalid stored cursor");
+      const posts = await getPosts(source, cursor);
+      if (cursor === null) {
+        const latest = posts[posts.length - 1].id;
+        await redis.set(cursorKey, latest);
+        results.push({ source, initialized: true, cursor: latest });
         continue;
       }
-
-      const latestId = posts[posts.length - 1].id;
-      const inWindow = posts.filter((post) => post.publishedAt >= windowStart && post.publishedAt <= Date.now());
       let forwarded = 0;
       let alreadySent = 0;
-      let skippedUnsupported = 0;
-
-      for (const post of inWindow) {
-        const sentKey = `teleshift:${source}:sent:${post.id}`;
-        const wasSent = await redis.get<string>(sentKey);
-        if (wasSent) { alreadySent++; continue; }
-
-        if (!post.text && !post.photos.length) {
-          await redis.set(sentKey, "unsupported");
-          skippedUnsupported++;
-          continue;
+      let unsupported = 0;
+      for (const post of posts) {
+        const base = "teleshift:" + source + ":sent:" + post.id;
+        if (await redis.get(base)) alreadySent++;
+        else if (!post.html && !post.photos.length) {
+          await redis.set(base, "unsupported");
+          unsupported++;
+        } else {
+          await forward(token, source, post, redis);
+          forwarded++;
+          console.info("TeleShift delivered", source, post.id);
         }
-
-        await forwardPost(token, source, post, redis);
-        await redis.set(sentKey, "1");
-        forwarded++;
+        await redis.set(cursorKey, post.id);
       }
-
-      await redis.set(cursorKey, latestId);
-      results.push({ source, checked: posts.length, inWindow: inWindow.length, forwarded, alreadySent, skippedUnsupported, latestPostId: latestId });
+      results.push({ source, forwarded, alreadySent, unsupported });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unknown error";
+      console.error("TeleShift source failed", source, message);
+      results.push({ source, error: message });
+    } finally {
+      if (acquired) {
+        try {
+          await redis.eval("if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end", [lock], [owner]);
+        } catch { console.error("TeleShift lock release failed", source); }
+      }
     }
-
-    return NextResponse.json({
-      ok: true,
-      sources: results,
-      totals: {
-        forwarded: results.reduce((sum, item) => sum + (item.forwarded || 0), 0),
-        alreadySent: results.reduce((sum, item) => sum + (item.alreadySent || 0), 0),
-      },
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Unexpected sync error";
-    console.error("TeleShift sync error:", message);
-    return NextResponse.json({ ok: false, error: message }, { status: 500 });
   }
+  const ok = results.every(r => !r.error && !r.busy);
+  return NextResponse.json({ ok, sources: results }, { status: ok ? 200 : 503 });
 }
