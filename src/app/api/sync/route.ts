@@ -106,16 +106,16 @@ function formatPostText(value: string): string {
     if (!allowed.has(tag)) { node.replaceWith(node.contents()); return; }
     const href = tag === "a" ? String(node.attr("href") || "") : "";
     for (const attribute of Object.keys(element.attribs || {})) node.removeAttr(attribute);
-    if (tag === "a" && /^https?:\\/\\//i.test(href)) node.attr("href", href);
+    if (tag === "a" && /^https?:\/\//i.test(href)) node.attr("href", href);
   });
 
   let formatted = root.html() || "";
   // Telegram HTML does not support <br>; use literal newlines instead.
-  formatted = formatted.replace(/<br\\s*\\/?\\s*>/gi, "\\n");
-  formatted = formatted.replace(/\\n{3,}/g, "\\n\\n").trim();
+  formatted = formatted.replace(/<br\s*\/?\s*>/gi, "\n");
+  formatted = formatted.replace(/\n{3,}/g, "\n\n").trim();
 
   const targetUsername = TARGET.startsWith("@") ? TARGET.slice(1) : TARGET;
-  return sanitizeUtf8(formatted + "\\n\\n<a href=\"https://t.me/" + targetUsername + "\">📢 Follow @" + targetUsername + "</a>");
+  return sanitizeUtf8(formatted + "\n\n<a href=\"https://t.me/" + targetUsername + "\">📢 Follow @" + targetUsername + "</a>");
 }
 
 async function sendPhotoByUpload(token: string, photoUrl: string, caption?: string) {
