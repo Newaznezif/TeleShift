@@ -134,7 +134,9 @@ export function formatContent(html: string, sources: readonly string[] = []): Co
     const start = text.length;
     for (const child of node.children || []) visit(child);
     const length = text.length - start;
-    const type = styles[tag];
+    const spoiler = tag === "tg-spoiler" ||
+      (tag === "span" && (node.attribs?.class || "").split(/\s+/).includes("tg-spoiler"));
+    const type = spoiler ? "spoiler" : styles[tag];
     const href = node.attribs?.href || "";
     const url = tag === "a" ? safeUrl(href) || (isSourceUrl(href, sources) ? href : undefined) : undefined;
     if (length && type) entities.push({ type, offset: start, length });

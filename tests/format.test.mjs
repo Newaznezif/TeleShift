@@ -103,3 +103,22 @@ test("removes source-linked slogans while preserving external URLs and unrelated
   assert.equal(c.text.slice(bold.offset, bold.offset + bold.length), "Application deadline: Monday");
 });
 
+test("preserves Telegram spoilers and other formatting through cleanup", () => {
+  const c = formatContent(
+    '<p><b>Title</b><br><tg-spoiler>Hidden</tg-spoiler></p>' +
+    '<p><span class="tg-spoiler">Secret</span> <u>Underlined</u> ' +
+    '<i>Italic</i> <s>Strike</s> <code>Code</code> ' +
+    '<a href="https://example.org/apply">Apply</a> @opportunity_alerts</p>',
+    ["opportunity_alerts"]);
+  const spans = type => c.entities.filter(e => e.type === type)
+    .map(e => c.text.slice(e.offset, e.offset + e.length));
+  assert.deepEqual(spans("spoiler"), ["Hidden", "Secret"]);
+  assert.deepEqual(spans("bold"), ["Title"]);
+  assert.deepEqual(spans("underline"), ["Underlined"]);
+  assert.deepEqual(spans("italic"), ["Italic"]);
+  assert.deepEqual(spans("strikethrough"), ["Strike"]);
+  assert.deepEqual(spans("code"), ["Code"]);
+  assert.ok(c.text.includes("Title\nHidden\nSecret"));
+  assert.ok(c.entities.some(e => e.url === "https://example.org/apply"));
+});
+
